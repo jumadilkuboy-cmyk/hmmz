@@ -1,9 +1,28 @@
 #!/bin/sh
-# NDK: export NDK=/path/ndk (atau set CC langsung ke aarch64-linux-android26-clang)
 set -e
+
 CC=${CC:-${NDK:+$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/}aarch64-linux-android26-clang}
+CXX=${CXX:-${NDK:+$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/}aarch64-linux-android26-clang++}
+
+# Kompilasi bagian C (ChunkSched core)
 $CC -O3 -flto -fvisibility=hidden -ffunction-sections -fdata-sections \
-  -shared -fPIC -Wall -Wextra \
-  -Wl,--strip-all -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
-  chunksched.c -o libchunksched.so -llog -ldl
-ls -l libchunksched.so
+  -fPIC -Wall -Wextra -c chunksched.c -o chunksched.o
+
+# Kompilasi bagian C++ (ImGui + Overlay UI)
+$CXX -std=c++17 -O3 -flto -fvisibility=hidden -ffunction-sections -fdata-sections \
+  -fPIC -DIMGUI_IMPL_OPENGL_ES3 \
+  -I. -Iimgui -Iimgui/backends -Idobby/include \
+  -c overlay.cpp \
+  imgui/imgui.cpp \
+  imgui/imgui_draw.cpp \
+  imgui/imgui_tables.cpp \
+  imgui/imgui_widgets.cpp \
+  imgui/backends/imgui_impl_opengl3.cpp \
+  imgui/backends/imgui_impl_android.cpp
+
+# Gabungkan menjadi libchunksched.so
+$CXX -O3 -flto -shared -Wl,--strip-all -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+  *.o dobby/lib/arm64-v8a/libdobby.a \
+  -o libchunksched.so -llog -ldl -lEGL -lGLESv3 -landroid
+
+ls -lh libchunksched.so
