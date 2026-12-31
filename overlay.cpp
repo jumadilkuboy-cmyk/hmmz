@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cfloat>
+#include <cstdint>
 #include <cstdio>
 #include <mutex>
 
@@ -64,6 +65,84 @@ double mono() {
   timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* ---------- frametime (uji A/B) ---------- */
+// Hanya disentuh thread render, di bawah ui_mu.
+
+constexpr int BINS = 1000;        // 0,25 ms per bin, sampai 250 ms
+constexpr double BIN_MS = 0.25;
+constexpr double SKIP_S = 3.0;    // jeda setelah menu ditutup atau scheduler di-on/off
+
+struct FrameStats {
+  uint32_t hist[BINS];
+  uint32_t n, engaged;
+  double sum_ms;
+
+  void add(double ms, bool act) {
+    int i = static_cast<int>(ms / BIN_MS);
+    hist[i < BINS ? i : BINS - 1]++;
+    n++;
+    engaged += act;
+    sum_ms += ms;
+  }
+  double percentile(int pct) const {
+    const uint64_t target = (static_cast<uint64_t>(n) * pct + 99) / 100;
+    uint64_t seen = 0;
+    for (int i = 0; i < BINS; i++) {
+      seen += hist[i];
+      if (seen >= target) return (i + 1) * BIN_MS;
+    }
+    return BINS * BIN_MS;
+  }
+};
+
+FrameStats stats[2];  // [0] = scheduler OFF, [1] = ON
+double skip_until, next_poll;
+bool sched_on, sched_engaged, menu_was_open;
+decltype(CsSettings::mode) on_mode = CS_MODE_ADAPTIVE;  // mode yang dipulihkan saat tombol ON ditekan
+
+void record_frame(double now, double dt) {
+  if (now >= next_poll) {
+    next_poll = now + 0.5;
+    CsSettings set;
+    CsStatus st;
+    cs_snapshot(&set, &st);
+    const bool on = set.mode != CS_MODE_LOG && !st.fallback;
+    if (!st.ready || on != sched_on) skip_until = now + SKIP_S;
+    sched_on = on;
+    sched_engaged = st.engaged;
+  }
+  if (menu_open) {
+    skip_until = now + SKIP_S;
+    return;
+  }
+  if (now < skip_until || dt <= 0 || dt > 1.0) return;  // > 1 dtk: game dijeda
+  stats[sched_on].add(dt * 1000.0, sched_engaged);
+}
+
+void stats_line(int on, char *b, size_t size) {
+  const FrameStats &f = stats[on];
+  const char *name = on ? "ON " : "OFF";
+  if (!f.n) {
+    snprintf(b, size, "%s belum ada data", name);
+    return;
+  }
+  int len = snprintf(b, size, "%s %.1f / %.1f / %.1f  %.0fs", name, f.sum_ms / f.n,
+                     f.percentile(95), f.percentile(99), f.sum_ms / 1000.0);
+  if (on && len > 0 && static_cast<size_t>(len) < size)
+    snprintf(b + len, size - len, "  aktif %.0f%%", f.engaged * 100.0 / f.n);
+}
+
+// dipanggil saat menu dibuka, jadi tidak ada tulis file di tengah pengukuran
+void log_stats() {
+  if (!stats[0].n && !stats[1].n) return;
+  for (int on = 1; on >= 0; on--) {
+    char line[96], b[128];
+    stats_line(on, line, sizeof line);
+    snprintf(b, sizeof b, "frametime ms rata/p95/p99: %s", line);
+    cs_log(b);
+  }
 }
 
 /* ---------- UI ---------- */
@@ -133,6 +212,13 @@ void draw_menu() {
 
     static const char *const NAME[CS_NPRESET] = {"Balanced", "Elytra", "Shader", "Hemat"};
     bool commit = false, busy = false;
+    const bool is_on = edit.mode != CS_MODE_LOG;
+    if (is_on) on_mode = edit.mode;
+    if (ImGui::Button(is_on ? "Scheduler: ON" : "Scheduler: OFF", ImVec2(-FLT_MIN, 0))) {
+      if (is_on) edit.mode = CS_MODE_LOG;  // OFF = mode log, prioritas dipulihkan
+      else edit.mode = on_mode;
+      commit = true;
+    }
     const int match = cs_preset_match(&edit);
     const float width = (ImGui::GetContentRegionAvail().x -
                          ImGui::GetStyle().ItemSpacing.x * (CS_NPRESET - 1)) / CS_NPRESET;
@@ -168,6 +254,15 @@ void draw_menu() {
     }
     editing = busy;
     if (commit) cs_submit(&edit);  // worker yang menerapkan dan menulis file
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Frametime ms: rata / p95 / p99");
+    for (int on = 1; on >= 0; on--) {
+      char line[96];
+      stats_line(on, line, sizeof line);
+      ImGui::TextUnformatted(line);
+    }
+    if (ImGui::Button("Reset angka")) stats[0] = stats[1] = FrameStats{};
   }
 
   const ImVec2 p = ImGui::GetWindowPos(), s = ImGui::GetWindowSize();
@@ -235,8 +330,10 @@ void render(EGLDisplay dpy, EGLSurface surface) {
   ImGuiIO &io = ImGui::GetIO();
   io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
   const double now = mono();
-  io.DeltaTime = last_frame > 0 && now > last_frame ? static_cast<float>(now - last_frame) : 1.0f / 60;
+  const double dt = last_frame > 0 ? now - last_frame : 0;
+  io.DeltaTime = dt > 0 ? static_cast<float>(dt) : 1.0f / 60;
   last_frame = now;
+  record_frame(now, dt);
 
   // state yang tidak (selalu) dipulihkan backend ImGui
   GLint fbo = 0, pbo = 0;
@@ -251,6 +348,8 @@ void render(EGLDisplay dpy, EGLSurface surface) {
   ImGui_ImplOpenGL3_NewFrame();
   ImGui::NewFrame();
   draw_pill();
+  if (menu_open && !menu_was_open) log_stats();
+  menu_was_open = menu_open;
   if (menu_open) draw_menu();
   else editing = false;
   ImGui::Render();
