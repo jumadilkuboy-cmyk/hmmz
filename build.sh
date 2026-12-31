@@ -5,11 +5,11 @@ CC=${CC:-${NDK:+$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/}aarch64-linux-an
 CXX=${CXX:-${NDK:+$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/}aarch64-linux-android26-clang++}
 
 # Kompilasi bagian C (ChunkSched core)
-$CC -O3 -flto -fvisibility=hidden -ffunction-sections -fdata-sections \
+$CC -O3 -DNDEBUG -flto -fvisibility=hidden -ffunction-sections -fdata-sections \
   -fPIC -Wall -Wextra -c chunksched.c -o chunksched.o
 
 # Kompilasi bagian C++ (ImGui + Overlay UI)
-$CXX -std=c++17 -O3 -flto -fvisibility=hidden -ffunction-sections -fdata-sections \
+$CXX -std=c++17 -O3 -DNDEBUG -flto -fvisibility=hidden -ffunction-sections -fdata-sections \
   -fPIC -DIMGUI_IMPL_OPENGL_ES3 \
   -I. -Iimgui -Iimgui/backends -Idobby/include \
   -c overlay.cpp \
