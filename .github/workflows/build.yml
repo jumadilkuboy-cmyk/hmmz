@@ -20,23 +20,15 @@ jobs:
           ndk-version: r27c
           add-to-path: false
 
-      - name: Download Dear ImGui & Build Dobby
-        env:
-          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+      - name: Download Dear ImGui & Dobby
         run: |
           git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git imgui
+          curl -fL --retry 3 -o dobby.aar https://repo1.maven.org/maven2/io/github/vvb2060/ndk/dobby/1.2/dobby-1.2.aar
+          unzip -l dobby.aar
+          unzip -q dobby.aar -d dobby-aar
           mkdir -p dobby/include dobby/lib/arm64-v8a
-          git clone --depth 1 https://github.com/chiteroman/Dobby.git dobby-src
-          cmake -B dobby-build -S dobby-src \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-26 \
-            -DDOBBY_GENERATE_SHARED=OFF \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build dobby-build -j4
-          cp dobby-src/include/dobby.h dobby/include/
-          cp "$(find dobby-build -name 'libdobby*.a' | head -n1)" dobby/lib/arm64-v8a/libdobby.a
+          cp "$(find dobby-aar -name dobby.h | head -n1)" dobby/include/
+          cp "$(find dobby-aar -path '*arm64-v8a*' -name libdobby.a | head -n1)" dobby/lib/arm64-v8a/
 
       - name: Compile libchunksched.so (ARM64)
         env:
