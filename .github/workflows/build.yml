@@ -1,25 +1,3 @@
-name: Build ChunkSched v0.8.0 (ImGui + Presets)
-
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        with:
-          ndk-version: r27c
-          add-to-path: false
-
       - name: Download Dear ImGui & Build Dobby
         env:
           NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -36,27 +14,3 @@ jobs:
           cmake --build dobby-build -j4
           cp dobby-src/include/dobby.h dobby/include/
           cp dobby-build/libdobby.a dobby/lib/arm64-v8a/
-
-      - name: Compile libchunksched.so (ARM64)
-        env:
-          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: |
-          chmod +x build.sh
-          ./build.sh
-
-      - name: Package ChunkSched-0.8.0.levipack
-        run: |
-          mkdir -p pkg/ChunkSched/config
-          cp libchunksched.so pkg/ChunkSched/
-          cp manifest.json pkg/ChunkSched/
-          cp chunksched.conf pkg/ChunkSched/config/
-          cd pkg
-          zip -r ../ChunkSched-0.8.0.levipack ChunkSched/
-          cd ..
-          ls -lh ChunkSched-0.8.0.levipack
-
-      - name: Upload Artifact (.levipack)
-        uses: actions/upload-artifact@v4
-        with:
-          name: ChunkSched-0.8.0.levipack
-          path: ChunkSched-0.8.0.levipack
