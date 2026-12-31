@@ -8,10 +8,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <pthread.h>
+
 #include <atomic>
+#include <cerrno>
 #include <cfloat>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 #include "dobby.h"
@@ -43,19 +47,44 @@ std::atomic<bool> swap_bad{false}, event_bad{false};  // loop trampoline pernah 
 std::atomic<bool> active{false}, preloader_seen{false};
 std::atomic<int> in_flight{0};
 
-// Penjaga re-entrancy per thread. Pakai counter, bukan bool murni: dengan bool, panggilan
-// bersarang tetap diteruskan ke orig_* dan, kalau trampoline berputar balik ke hook ini,
-// loop-nya jalan terus sampai stack habis. Counter bisa mendeteksi dan memutusnya.
+// Penjaga re-entrancy per thread, dipakai SEMUA hook.
+// in_hook : true selama thread ini ada di dalam salah satu hook kita; hanya hook terluar
+//           yang boleh menggambar UI / mengonsumsi input, panggilan nested langsung ke orig_*.
+// *_nest  : counter pelengkap. bool saja tidak bisa memutus loop trampoline (nested tetap
+//           memanggil orig_*, yang berputar balik ke hook, sampai stack habis).
 constexpr int MAX_NEST = 3;  // 1 = hook luar, 2..3 = nested sah (hook mod lain), 4 = loop
+static thread_local bool in_hook = false;
 static thread_local int swap_nest = 0;
 static thread_local int event_nest = 0;
 static thread_local bool in_ui = false;  // thread ini sedang memegang ui_mu (di dalam render)
+
+struct HookScope {
+  int &depth;
+  const bool outer;
+  explicit HookScope(int &d) : depth(d), outer(!in_hook) {
+    depth++;
+    in_hook = true;
+    in_flight++;
+  }
+  ~HookScope() {
+    in_flight--;
+    depth--;
+    if (outer) in_hook = false;
+  }
+};
+
+// Pemasangan hook tertunda (thread latar)
+std::mutex life_mu;
+pthread_t installer_thr;
+bool installer_alive;  // dijaga life_mu
+std::atomic<bool> installer_done{false}, stop_req{false}, swap_seen{false};
 
 // ImGui tidak thread-safe: semua di bawah ini dijaga ui_mu (render vs input)
 std::mutex ui_mu;
 ImGuiContext *imgui;
 EGLContext egl_ctx = EGL_NO_CONTEXT;
 int context_inits;
+bool first_frame_logged;
 float scale = 1.0f;
 double last_frame;
 Rect pill_rect, menu_rect;
@@ -324,15 +353,15 @@ void render(EGLDisplay dpy, EGLSurface surface) {
   const EGLContext ctx = eglGetCurrentContext();
   EGLint w = 0, h = 0;
   if (ctx == EGL_NO_CONTEXT || !eglQuerySurface(dpy, surface, EGL_WIDTH, &w) ||
-      !eglQuerySurface(dpy, surface, EGL_HEIGHT, &h) || w < 320 || h < 240)
-    return;
+      !eglQuerySurface(dpy, surface, EGL_HEIGHT, &h) || w <= 0 || h <= 0)
+    return;  // surface belum siap: jangan inisialisasi apa pun
 
   std::lock_guard<std::mutex> lock(ui_mu);
   struct UiScope {
     UiScope() { in_ui = true; }
     ~UiScope() { in_ui = false; }
   } ui_scope;  // on_touch/consume_native di thread ini tidak boleh mengunci ui_mu lagi
-  if (ctx != egl_ctx) {
+  if (ctx != egl_ctx) {  // sekali per EGL context (context baru = objek GL lama tidak berlaku)
     egl_ctx = ctx;
     editing = false;
     if (!init_imgui(h)) imgui = nullptr;
@@ -371,6 +400,13 @@ void render(EGLDisplay dpy, EGLSurface surface) {
   glColorMask(mask[0], mask[1], mask[2], mask[3]);
   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(pbo));
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(fbo));
+
+  if (!first_frame_logged) {
+    first_frame_logged = true;
+    char b[48];
+    snprintf(b, sizeof b, "%dx%d", static_cast<int>(w), static_cast<int>(h));
+    logf("frame ImGui pertama dirender", b);
+  }
 }
 
 // Hanya dipanggil dari hook_swap saat loop trampoline terbukti (stack akan habis).
@@ -390,11 +426,11 @@ EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surface) {
   const SwapFn orig = orig_swap;
   if (!orig) return EGL_TRUE;
   if (swap_nest >= MAX_NEST) return bypass_swap(dpy, surface);
-  struct Nest {
-    Nest() { swap_nest++; in_flight++; }
-    ~Nest() { in_flight--; swap_nest--; }
-  } nest;
-  if (swap_nest == 1 && active) render(dpy, surface);  // UI hanya di panggilan terluar
+  HookScope scope(swap_nest);
+  if (scope.outer) {  // UI hanya di hook terluar, dan SELALU sebelum swap asli
+    if (!swap_seen.exchange(true)) logf("eglSwapBuffers dipanggil pertama kali", nullptr);
+    if (active) render(dpy, surface);
+  }
   return orig(dpy, surface);  // selalu lewat trampoline; jangan panggil swap_target dari sini
 }
 
@@ -480,11 +516,8 @@ int32_t hook_get_event(AInputQueue *queue, AInputEvent **out) {
   const GetEventFn orig = orig_get_event;
   if (!orig) return -1;
   if (event_nest >= MAX_NEST) return bypass_event(queue, out);
-  struct Nest {
-    Nest() { event_nest++; in_flight++; }
-    ~Nest() { in_flight--; event_nest--; }
-  } nest;
-  if (event_nest > 1) return orig(queue, out);  // nested: teruskan apa adanya, tanpa konsumsi/loop
+  HookScope scope(event_nest);
+  if (!scope.outer) return orig(queue, out);  // nested: teruskan apa adanya, tanpa konsumsi/loop
   int32_t r;
   for (;;) {
     r = orig(queue, out);
@@ -496,9 +529,37 @@ int32_t hook_get_event(AInputQueue *queue, AInputEvent **out) {
 
 /* ---------- pasang / lepas ---------- */
 
+// RTLD_NOLOAD: hanya mengembalikan simbol bila library SUDAH termuat, tidak pernah memuat sendiri
 void *symbol(const char *lib, const char *name) {
-  void *h = dlopen(lib, RTLD_NOW);
-  return h ? dlsym(h, name) : nullptr;
+  void *h = dlopen(lib, RTLD_NOW | RTLD_NOLOAD);
+  if (!h) return nullptr;
+  void *p = dlsym(h, name);
+  dlclose(h);
+  return p;
+}
+
+bool in_maps(const char *name) {
+  FILE *f = fopen("/proc/self/maps", "re");
+  if (!f) return false;
+  char l[512];
+  bool hit = false;
+  while (!hit && fgets(l, sizeof l, f)) hit = strstr(l, name) != nullptr;
+  fclose(f);
+  return hit;
+}
+
+bool lib_loaded(const char *name) {
+  if (void *h = dlopen(name, RTLD_NOW | RTLD_NOLOAD)) {
+    dlclose(h);
+    return true;
+  }
+  return in_maps(name);  // cadangan bila launcher memuat lewat path penuh
+}
+
+// tidur dalam potongan 100 ms; false bila diminta berhenti
+bool nap(int ms) {
+  for (int t = 0; t < ms && !stop_req; t += 100) usleep(100000);
+  return !stop_req;
 }
 
 // menyesuaikan dua bentuk tanda tangan DobbyHook (void* lama, dobby_dummy_func_t baru)
@@ -519,52 +580,112 @@ void pin_library() {
     logf("library tidak bisa dipin", dlerror());
 }
 
-void register_preloader_touch() {
+bool register_preloader_touch() {
   static bool done;
-  if (done) return;
+  if (done) return true;
   using GetFn = PreloaderInput *(*)();
   auto get = reinterpret_cast<GetFn>(dlsym(RTLD_DEFAULT, "GetPreloaderInput"));
   if (!get) get = reinterpret_cast<GetFn>(symbol("libpreloader.so", "GetPreloaderInput"));
   PreloaderInput *input = get ? get() : nullptr;
   if (!input || !input->RegisterTouchCallback) {
-    logf("API sentuh preloader tidak ada, hanya AInputQueue", nullptr);
-    return;
+    logf("API sentuh preloader tidak ada, pakai hook AInputQueue", nullptr);
+    return false;
   }
   pin_library();
   input->RegisterTouchCallback(on_touch);
   done = true;
   logf("sentuhan lewat API preloader", nullptr);
+  return true;
+}
+
+// Thread latar: menunggu libEGL.so dan libminecraftpe.so benar-benar termuat, baru memasang hook.
+// Tidak ada hook di constructor/PLMod_Enable, dan tidak ada hook pthread_create atau thread
+// "Rendering Pool". Prioritas thread diatur worker ChunkSched lewat /proc/self/task.
+void *installer(void *) {
+  pthread_setname_np(pthread_self(), "chunksched-hook");  // mengandung "chunksched": dilindungi
+  logf("hook ditunda, menunggu libEGL.so dan libminecraftpe.so", nullptr);
+  const double t0 = mono();
+  void *egl_swap = nullptr;
+  for (;;) {
+    if (!egl_swap) egl_swap = symbol("libEGL.so", "eglSwapBuffers");
+    if (egl_swap && lib_loaded("libminecraftpe.so")) break;
+    if (mono() - t0 > 180) {
+      logf("timeout menunggu library, hook tidak dipasang", nullptr);
+      installer_done = true;
+      return nullptr;
+    }
+    if (!nap(250)) {
+      installer_done = true;
+      return nullptr;
+    }
+  }
+  if (!nap(1000)) {  // beri game waktu menyelesaikan inisialisasi render
+    installer_done = true;
+    return nullptr;
+  }
+
+  char b[96];
+  orig_swap = nullptr;  // jangan pakai sisa pemasangan sebelumnya
+  swap_target = egl_swap;
+  swap_hooked = install(swap_target, reinterpret_cast<void *>(hook_swap),
+                        reinterpret_cast<void **>(&orig_swap));
+  if (!swap_hooked) {
+    logf("hook eglSwapBuffers gagal", nullptr);
+    installer_done = true;
+    return nullptr;
+  }
+  snprintf(b, sizeof b, "eglSwapBuffers @ %p, %.1f dtk setelah mulai", swap_target, mono() - t0);
+  logf("hook terpasang", b);
+
+  // Hook input hanya jadi cadangan: bila API sentuh preloader ada, tidak ada patch tambahan
+  // di AInputQueue_getEvent (yang mungkin juga di-hook mod lain, mis. input delay).
+  if (!register_preloader_touch() && !event_bad) {
+    orig_get_event = nullptr;
+    event_target = symbol("libandroid.so", "AInputQueue_getEvent");
+    event_hooked = install(event_target, reinterpret_cast<void *>(hook_get_event),
+                           reinterpret_cast<void **>(&orig_get_event));
+    logf(event_hooked ? "hook AInputQueue_getEvent terpasang" : "hook AInputQueue_getEvent gagal",
+         nullptr);
+  }
+  active = true;
+  installer_done = true;
+  return nullptr;
 }
 
 }  // namespace
 
 extern "C" int overlay_start(void) {
+  std::lock_guard<std::mutex> guard(life_mu);
   if (active) return 1;
+  if (installer_alive) {
+    if (!installer_done) return 1;  // masih menunggu game siap
+    pthread_join(installer_thr, nullptr);
+    installer_alive = false;
+  }
   if (swap_bad) {
     logf("hook eglSwapBuffers dilewati: loop trampoline terdeteksi di sesi ini", nullptr);
     return 0;
   }
-  orig_swap = nullptr;  // jangan pakai sisa pemasangan sebelumnya
-  swap_target = symbol("libEGL.so", "eglSwapBuffers");
-  swap_hooked = install(swap_target, reinterpret_cast<void *>(hook_swap),
-                        reinterpret_cast<void **>(&orig_swap));
-  if (!swap_hooked) {
-    logf("hook eglSwapBuffers gagal", nullptr);
+  stop_req = false;
+  installer_done = false;
+  const int e = pthread_create(&installer_thr, nullptr, installer, nullptr);
+  if (e) {
+    logf("thread pemasang hook gagal dibuat", strerror(e));
     return 0;
   }
-  if (!event_bad) {
-    orig_get_event = nullptr;
-    event_target = symbol("libandroid.so", "AInputQueue_getEvent");
-    event_hooked = install(event_target, reinterpret_cast<void *>(hook_get_event),
-                           reinterpret_cast<void **>(&orig_get_event));
-    if (!event_hooked) logf("hook AInputQueue_getEvent gagal", nullptr);
-  }
-  register_preloader_touch();
-  active = true;
-  return 1;
+  installer_alive = true;
+  return 1;  // hook dipasang nanti oleh thread latar
 }
 
 extern "C" void overlay_stop(void) {
+  {
+    std::lock_guard<std::mutex> guard(life_mu);
+    stop_req = true;
+    if (installer_alive) {
+      pthread_join(installer_thr, nullptr);
+      installer_alive = false;
+    }
+  }
   active = false;
   if (swap_hooked.exchange(false)) DobbyDestroy(swap_target);   // exchange: tidak dobel dengan bypass_*
   if (event_hooked.exchange(false)) DobbyDestroy(event_target);
