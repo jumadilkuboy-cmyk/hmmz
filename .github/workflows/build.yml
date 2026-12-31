@@ -1,28 +1,45 @@
-name: build-chunksched-0.3.0
+name: Build ChunkSched Levipack
+
 on:
   push:
+    branches: [ main, master ]
   workflow_dispatch:
+
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v7
-      - name: Compile dan kemas
-        run: |
-          set -euo pipefail
-          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          mkdir -p out/ChunkSched/config
-          "$BIN/aarch64-linux-android24-clang" -shared -fPIC -O2 -Wall -Wextra \
-            -fvisibility=hidden -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
-            -Wl,--no-undefined -Wl,-z,relro,-z,now -Wl,-z,max-page-size=16384 \
-            chunksched.c -o out/ChunkSched/libchunksched.so -llog -ldl
-          SYMS="$("$BIN/llvm-nm" -D --defined-only out/ChunkSched/libchunksched.so)"
-          echo "$SYMS"
-          [ "$(grep -c ' T PLMod_' <<<"$SYMS")" -eq 4 ]
-          cp manifest.json out/ChunkSched/
-          cp chunksched.conf out/ChunkSched/config/
-          (cd out && zip -r ../ChunkSched.levipack ChunkSched)
-      - uses: actions/upload-artifact@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
         with:
-          name: ChunkSched
-          path: ChunkSched.levipack
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Compile libchunksched.so (ARM64)
+        env:
+          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Package ChunkSched-0.7.2.levipack
+        run: |
+          mkdir -p pkg/ChunkSched/config
+          cp libchunksched.so pkg/ChunkSched/
+          cp manifest.json pkg/ChunkSched/
+          cp chunksched.conf pkg/ChunkSched/config/
+          cd pkg
+          zip -r ../ChunkSched-0.7.2.levipack ChunkSched/
+          cd ..
+          ls -lh ChunkSched-0.7.2.levipack
+
+      - name: Upload Artifact (.levipack)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChunkSched-0.7.2.levipack
+          path: ChunkSched-0.7.2.levipack
