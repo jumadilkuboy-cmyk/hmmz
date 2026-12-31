@@ -21,7 +21,9 @@ $CXX -std=c++17 -O3 -flto -fvisibility=hidden -ffunction-sections -fdata-section
   imgui/backends/imgui_impl_android.cpp
 
 # Gabungkan menjadi libchunksched.so
-$CXX -O3 -flto -shared -Wl,--strip-all -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+# -z,defs: simbol yang hilang gagal di sini, bukan saat game memuat .so
+$CXX -O3 -flto -shared -static-libstdc++ -Wl,--strip-all -Wl,--gc-sections \
+  -Wl,--exclude-libs,ALL -Wl,-z,defs -Wl,-z,max-page-size=16384 \
   *.o dobby/lib/arm64-v8a/libdobby.a \
   -o libchunksched.so -llog -ldl -lEGL -lGLESv3 -landroid
 
