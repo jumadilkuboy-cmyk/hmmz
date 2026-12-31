@@ -548,4 +548,27 @@ extern "C" int overlay_start(void) {
   swap_target = symbol("libEGL.so", "eglSwapBuffers");
   swap_hooked = install(swap_target, reinterpret_cast<void *>(hook_swap),
                         reinterpret_cast<void **>(&orig_swap));
-  
+  if (!swap_hooked) {
+    logf("hook eglSwapBuffers gagal", nullptr);
+    return 0;
+  }
+  if (!event_bad) {
+    orig_get_event = nullptr;
+    event_target = symbol("libandroid.so", "AInputQueue_getEvent");
+    event_hooked = install(event_target, reinterpret_cast<void *>(hook_get_event),
+                           reinterpret_cast<void **>(&orig_get_event));
+    if (!event_hooked) logf("hook AInputQueue_getEvent gagal", nullptr);
+  }
+  register_preloader_touch();
+  active = true;
+  return 1;
+}
+
+extern "C" void overlay_stop(void) {
+  active = false;
+  if (swap_hooked.exchange(false)) DobbyDestroy(swap_target);   // exchange: tidak dobel dengan bypass_*
+  if (event_hooked.exchange(false)) DobbyDestroy(event_target);
+  for (int i = 0; i < 100 && in_flight > 0; i++) usleep(10000);  // tunggu hook yang sedang jalan
+  std::lock_guard<std::mutex> lock(ui_mu);
+  captured = menu_open = editing = false;
+}
