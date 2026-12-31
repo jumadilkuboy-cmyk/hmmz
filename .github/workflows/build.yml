@@ -1,4 +1,4 @@
-name: Build ChunkSched Levipack
+name: Build ChunkSched v0.8.0 (ImGui + Presets)
 
 on:
   push:
@@ -20,6 +20,23 @@ jobs:
           ndk-version: r27c
           add-to-path: false
 
+      - name: Download Dear ImGui & Build Dobby
+        env:
+          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          git clone --depth 1 --branch v1.91.5 https://github.com imgui
+          mkdir -p dobby/include dobby/lib/arm64-v8a
+          git clone --depth 1 https://github.com dobby-src
+          cmake -B dobby-build -S dobby-src \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DDOBBY_GENERATE_SHARED=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build dobby-build -j4
+          cp dobby-src/include/dobby.h dobby/include/
+          cp dobby-build/libdobby.a dobby/lib/arm64-v8a/
+
       - name: Compile libchunksched.so (ARM64)
         env:
           NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -27,19 +44,19 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-      - name: Package ChunkSched-0.7.2.levipack
+      - name: Package ChunkSched-0.8.0.levipack
         run: |
           mkdir -p pkg/ChunkSched/config
           cp libchunksched.so pkg/ChunkSched/
           cp manifest.json pkg/ChunkSched/
           cp chunksched.conf pkg/ChunkSched/config/
           cd pkg
-          zip -r ../ChunkSched-0.7.2.levipack ChunkSched/
+          zip -r ../ChunkSched-0.8.0.levipack ChunkSched/
           cd ..
-          ls -lh ChunkSched-0.7.2.levipack
+          ls -lh ChunkSched-0.8.0.levipack
 
       - name: Upload Artifact (.levipack)
         uses: actions/upload-artifact@v4
         with:
-          name: ChunkSched-0.7.2.levipack
-          path: ChunkSched-0.7.2.levipack
+          name: ChunkSched-0.8.0.levipack
+          path: ChunkSched-0.8.0.levipack
