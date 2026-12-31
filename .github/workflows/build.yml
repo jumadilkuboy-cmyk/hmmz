@@ -23,23 +23,31 @@ jobs:
       - name: Download Dear ImGui & build Dobby from source
         env:
           NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
-          # commit resmi jmpews/Dobby yang dikunci, agar hasil build tidak berubah sendiri
           DOBBY_REV: 5dfc8546954ce3b3198132ab13fddb89ee92cdd7
         run: |
-          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git imgui
+          GH="https://github.com"
+          git clone --depth 1 --branch v1.91.5 "${GH}/ocornut/imgui.git" imgui
 
           git init -q dobby-src
-          git -C dobby-src fetch -q --depth 1 https://github.com/jmpews/Dobby.git "$DOBBY_REV"
+          git -C dobby-src fetch -q --depth 1 "${GH}/jmpews/Dobby.git" "$DOBBY_REV"
           git -C dobby-src checkout -q FETCH_HEAD
+
+          ASM_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           cmake -S dobby-src -B dobby-build \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
-            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_ASM_COMPILER="$ASM_BIN" \
+            -DCMAKE_ASM_FLAGS="--target=aarch64-none-linux-android26" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
           cmake --build dobby-build --target dobby_static -j"$(nproc)"
 
           mkdir -p dobby/include dobby/lib/arm64-v8a
           cp dobby-src/include/dobby.h dobby/include/
-          cp "$(find dobby-build -name libdobby.a | head -n 1)" dobby/lib/arm64-v8a/
+          LIB_FOUND=$(find dobby-build -name "libdobby*.a" | head -n 1)
+          echo "Found Dobby lib: $LIB_FOUND"
+          cp "$LIB_FOUND" dobby/lib/arm64-v8a/libdobby.a
 
       - name: Compile libchunksched.so (ARM64)
         env:
