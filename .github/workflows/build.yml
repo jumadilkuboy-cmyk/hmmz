@@ -20,26 +20,16 @@ jobs:
           ndk-version: r26d
           add-to-path: false
 
-      - name: Download Dear ImGui & Build Dobby
-        env:
-          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+      - name: Download Dear ImGui & Prebuilt Dobby
         run: |
           GH="https://github.com"
           git clone --depth 1 --branch v1.91.5 "${GH}/ocornut/imgui.git" imgui
           mkdir -p dobby/include dobby/lib/arm64-v8a
-          git clone --depth 1 "${GH}/jmpews/Dobby.git" dobby-src
-          cmake -B dobby-build -S dobby-src \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-26 \
-            -DDOBBY_GENERATE_SHARED=OFF \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-Wno-error" \
-            -DCMAKE_CXX_FLAGS="-Wno-error"
-          cmake --build dobby-build -j4
-          cp dobby-src/include/dobby.h dobby/include/
-          find dobby-build -name "libdobby.a" -exec cp {} dobby/lib/arm64-v8a/ \;
-          ls -lh dobby/lib/arm64-v8a/libdobby.a
+          curl -fL -o dobby.tar.gz "${GH}/jmpews/Dobby/releases/download/2023.4.14/dobby-android-arm64-v8a.tar.gz"
+          tar -xzf dobby.tar.gz -C dobby
+          find dobby -name "dobby.h" -exec cp {} dobby/include/ \;
+          find dobby -name "libdobby.a" -exec cp {} dobby/lib/arm64-v8a/ \;
+          ls -lh dobby/include/dobby.h dobby/lib/arm64-v8a/libdobby.a
 
       - name: Compile libchunksched.so (ARM64)
         env:
@@ -64,3 +54,4 @@ jobs:
         with:
           name: ChunkSched-0.8.0.levipack
           path: ChunkSched-0.8.0.levipack
+
