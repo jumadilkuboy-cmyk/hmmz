@@ -1,0 +1,12 @@
+{
+  "type": "preload-native",
+  "name": "ChunkSched",
+  "author": "custom",
+  "version": "0.7.2",
+  "entry": "libchunksched.so",
+  "description": "Eksperimental: penjadwal prioritas thread adaptif, tanpa hook. Prioritas dipulihkan otomatis. Log: config/chunksched.log",
+  "minecraft_versions": [],
+  "overwrite_files": [
+    "config/chunksched.conf"
+  ]
+}
