@@ -38,9 +38,18 @@ struct Rect {
 SwapFn orig_swap;
 GetEventFn orig_get_event;
 void *swap_target, *event_target;
-bool swap_hooked, event_hooked;
+std::atomic<bool> swap_hooked{false}, event_hooked{false};
+std::atomic<bool> swap_bad{false}, event_bad{false};  // loop trampoline pernah terdeteksi: jangan dipasang lagi
 std::atomic<bool> active{false}, preloader_seen{false};
 std::atomic<int> in_flight{0};
+
+// Penjaga re-entrancy per thread. Pakai counter, bukan bool murni: dengan bool, panggilan
+// bersarang tetap diteruskan ke orig_* dan, kalau trampoline berputar balik ke hook ini,
+// loop-nya jalan terus sampai stack habis. Counter bisa mendeteksi dan memutusnya.
+constexpr int MAX_NEST = 3;  // 1 = hook luar, 2..3 = nested sah (hook mod lain), 4 = loop
+static thread_local int swap_nest = 0;
+static thread_local int event_nest = 0;
+static thread_local bool in_ui = false;  // thread ini sedang memegang ui_mu (di dalam render)
 
 // ImGui tidak thread-safe: semua di bawah ini dijaga ui_mu (render vs input)
 std::mutex ui_mu;
@@ -319,6 +328,10 @@ void render(EGLDisplay dpy, EGLSurface surface) {
     return;
 
   std::lock_guard<std::mutex> lock(ui_mu);
+  struct UiScope {
+    UiScope() { in_ui = true; }
+    ~UiScope() { in_ui = false; }
+  } ui_scope;  // on_touch/consume_native di thread ini tidak boleh mengunci ui_mu lagi
   if (ctx != egl_ctx) {
     egl_ctx = ctx;
     editing = false;
@@ -360,12 +373,29 @@ void render(EGLDisplay dpy, EGLSurface surface) {
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(fbo));
 }
 
+// Hanya dipanggil dari hook_swap saat loop trampoline terbukti (stack akan habis).
+// Memulihkan byte asli lalu memanggil fungsi aslinya langsung. Trampoline lama tetap hidup
+// (DobbyDestroy tidak membebaskannya), jadi thread lain yang masih di dalam hook tetap aman.
+EGLBoolean bypass_swap(EGLDisplay dpy, EGLSurface surface) {
+  active = false;
+  swap_bad = true;
+  if (!swap_hooked.exchange(false)) return EGL_TRUE;  // thread lain sedang/sudah melepas: lewati frame ini
+  DobbyDestroy(swap_target);
+  logf("loop trampoline eglSwapBuffers terdeteksi, hook dilepas", nullptr);
+  return reinterpret_cast<SwapFn>(swap_target)(dpy, surface);
+}
+
 EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surface) {
-  in_flight++;
-  if (active) render(dpy, surface);
-  const EGLBoolean r = orig_swap(dpy, surface);
-  in_flight--;
-  return r;
+  // Dibaca sekali. DobbyHook baru mengisi orig_swap SESUDAH patch aktif, jadi sempat null.
+  const SwapFn orig = orig_swap;
+  if (!orig) return EGL_TRUE;
+  if (swap_nest >= MAX_NEST) return bypass_swap(dpy, surface);
+  struct Nest {
+    Nest() { swap_nest++; in_flight++; }
+    ~Nest() { in_flight--; swap_nest--; }
+  } nest;
+  if (swap_nest == 1 && active) render(dpy, surface);  // UI hanya di panggilan terluar
+  return orig(dpy, surface);  // selalu lewat trampoline; jangan panggil swap_target dari sini
 }
 
 /* ---------- sentuhan ---------- */
@@ -383,7 +413,7 @@ void release_touch(ImGuiIO &io, bool cancel) {
 // Hanya gerakan yang DIMULAI oleh jari pertama di atas menu yang diambil.
 bool on_touch(int action, int id, float x, float y) {
   preloader_seen = true;
-  if (!active) return false;
+  if (!active || in_ui) return false;
   std::lock_guard<std::mutex> lock(ui_mu);
   if (!imgui) return false;
   if (action == AMOTION_EVENT_ACTION_DOWN) {
@@ -417,7 +447,7 @@ bool on_touch(int action, int id, float x, float y) {
 
 // Jalur cadangan untuk game/loader yang membaca input lewat AInputQueue
 bool consume_native(const AInputEvent *ev) {
-  if (!active || preloader_seen || AInputEvent_getType(ev) != AINPUT_EVENT_TYPE_MOTION ||
+  if (!active || in_ui || preloader_seen || AInputEvent_getType(ev) != AINPUT_EVENT_TYPE_MOTION ||
       (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN)
     return false;
   const int action = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
@@ -437,15 +467,30 @@ bool consume_native(const AInputEvent *ev) {
   return true;
 }
 
+// Sama seperti bypass_swap, untuk AInputQueue_getEvent. -1 = tidak ada event (aman).
+int32_t bypass_event(AInputQueue *queue, AInputEvent **out) {
+  event_bad = true;
+  if (!event_hooked.exchange(false)) return -1;
+  DobbyDestroy(event_target);
+  logf("loop trampoline AInputQueue_getEvent terdeteksi, hook dilepas", nullptr);
+  return reinterpret_cast<GetEventFn>(event_target)(queue, out);
+}
+
 int32_t hook_get_event(AInputQueue *queue, AInputEvent **out) {
-  in_flight++;
+  const GetEventFn orig = orig_get_event;
+  if (!orig) return -1;
+  if (event_nest >= MAX_NEST) return bypass_event(queue, out);
+  struct Nest {
+    Nest() { event_nest++; in_flight++; }
+    ~Nest() { in_flight--; event_nest--; }
+  } nest;
+  if (event_nest > 1) return orig(queue, out);  // nested: teruskan apa adanya, tanpa konsumsi/loop
   int32_t r;
   for (;;) {
-    r = orig_get_event(queue, out);
+    r = orig(queue, out);
     if (r < 0 || !out || !*out || !consume_native(*out)) break;
     AInputQueue_finishEvent(queue, *out, 1);
   }
-  in_flight--;
   return r;
 }
 
@@ -495,28 +540,12 @@ void register_preloader_touch() {
 
 extern "C" int overlay_start(void) {
   if (active) return 1;
+  if (swap_bad) {
+    logf("hook eglSwapBuffers dilewati: loop trampoline terdeteksi di sesi ini", nullptr);
+    return 0;
+  }
+  orig_swap = nullptr;  // jangan pakai sisa pemasangan sebelumnya
   swap_target = symbol("libEGL.so", "eglSwapBuffers");
   swap_hooked = install(swap_target, reinterpret_cast<void *>(hook_swap),
                         reinterpret_cast<void **>(&orig_swap));
-  if (!swap_hooked) {
-    logf("hook eglSwapBuffers gagal", nullptr);
-    return 0;
-  }
-  event_target = symbol("libandroid.so", "AInputQueue_getEvent");
-  event_hooked = install(event_target, reinterpret_cast<void *>(hook_get_event),
-                         reinterpret_cast<void **>(&orig_get_event));
-  if (!event_hooked) logf("hook AInputQueue_getEvent gagal", nullptr);
-  register_preloader_touch();
-  active = true;
-  return 1;
-}
-
-extern "C" void overlay_stop(void) {
-  active = false;
-  if (swap_hooked) DobbyDestroy(swap_target);
-  if (event_hooked) DobbyDestroy(event_target);
-  swap_hooked = event_hooked = false;
-  for (int i = 0; i < 100 && in_flight > 0; i++) usleep(10000);  // tunggu hook yang sedang jalan
-  std::lock_guard<std::mutex> lock(ui_mu);
-  captured = menu_open = editing = false;
-}
+  
