@@ -5,6 +5,9 @@
 #include <GLES3/gl3.h>
 #include <android/input.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,7 +44,7 @@ struct Rect {
 
 SwapFn orig_swap;
 GetEventFn orig_get_event;
-void *swap_target, *event_target;
+void *event_target;  // hook inline hanya untuk AInputQueue_getEvent (cadangan); swap lewat GOT
 std::atomic<bool> swap_hooked{false}, event_hooked{false};
 std::atomic<bool> swap_bad{false}, event_bad{false};  // loop trampoline pernah terdeteksi: jangan dipasang lagi
 std::atomic<bool> active{false}, preloader_seen{false};
@@ -57,6 +60,7 @@ static thread_local bool in_hook = false;
 static thread_local int swap_nest = 0;
 static thread_local int event_nest = 0;
 static thread_local bool in_ui = false;  // thread ini sedang memegang ui_mu (di dalam render)
+static thread_local bool in_bypass = false;  // thread ini sedang di jalur pemutus loop
 
 struct HookScope {
   int &depth;
@@ -409,23 +413,194 @@ void render(EGLDisplay dpy, EGLSurface surface) {
   }
 }
 
-// Hanya dipanggil dari hook_swap saat loop trampoline terbukti (stack akan habis).
-// Memulihkan byte asli lalu memanggil fungsi aslinya langsung. Trampoline lama tetap hidup
-// (DobbyDestroy tidak membebaskannya), jadi thread lain yang masih di dalam hook tetap aman.
-EGLBoolean bypass_swap(EGLDisplay dpy, EGLSurface surface) {
+/* ---------- GOT hook eglSwapBuffers (tanpa patch kode) ---------- */
+// Yang diubah hanya satu slot pointer di tabel impor libminecraftpe.so. Badan fungsi
+// eglSwapBuffers di libEGL.so tidak disentuh, jadi tidak bisa bentrok dengan hook inline
+// mod lain (preloader, Catalyst, sodium) dan tidak ada trampoline yang bisa berputar balik.
+
+constexpr uint32_t kRelJumpSlot = 1026;  // R_AARCH64_JUMP_SLOT
+constexpr uint32_t kRelGlobDat = 1025;   // R_AARCH64_GLOB_DAT
+constexpr int MAX_SLOTS = 4;
+constexpr uint32_t kDtAndroidRela = 0x6000000f;  // DT_ANDROID_RELA (relokasi packed)
+
+void **got_slots[MAX_SLOTS];
+int got_count;
+
+EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surface);
+
+struct GotQuery {
+  const char *module;       // potongan path modul; nullptr = semua modul (hanya melapor)
+  const char *symbol;
+  void *real;               // eglSwapBuffers asli dari libEGL.so (untuk slot lazy yang belum di-resolve)
+  void *replacement;
+  bool patch;
+  bool packed;
+  int hits;
+  char who[200];            // modul pengimpor (mode lapor)
+};
+
+struct Img {
+  uintptr_t bias = 0;
+  const ElfW(Sym) *symtab = nullptr;
+  const char *strtab = nullptr;
+  const ElfW(Rela) *jmprel = nullptr, *rela = nullptr;
+  size_t jmprel_sz = 0, rela_sz = 0;
+  bool packed = false;
+};
+
+// Parser ELF64 mandiri: .dynamic -> DT_SYMTAB/DT_STRTAB/DT_JMPREL(.rela.plt)/DT_RELA(.rela.dyn)
+bool parse_img(const dl_phdr_info *info, Img &im) {
+  im = Img();
+  im.bias = info->dlpi_addr;
+  const ElfW(Dyn) *dyn = nullptr;
+  for (int i = 0; i < info->dlpi_phnum; i++)
+    if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+      dyn = reinterpret_cast<const ElfW(Dyn) *>(im.bias + info->dlpi_phdr[i].p_vaddr);
+      break;
+    }
+  if (!dyn) return false;
+  // d_ptr bisa berupa vaddr (belum direlokasi) atau alamat mutlak, tergantung linker
+  auto fix = [&](uintptr_t p) { return p < im.bias ? p + im.bias : p; };
+  for (; dyn->d_tag != DT_NULL; dyn++) {
+    const uintptr_t v = static_cast<uintptr_t>(dyn->d_un.d_ptr);
+    switch (static_cast<uint64_t>(dyn->d_tag)) {
+      case DT_SYMTAB: im.symtab = reinterpret_cast<const ElfW(Sym) *>(fix(v)); break;
+      case DT_STRTAB: im.strtab = reinterpret_cast<const char *>(fix(v)); break;
+      case DT_JMPREL: im.jmprel = reinterpret_cast<const ElfW(Rela) *>(fix(v)); break;
+      case DT_PLTRELSZ: im.jmprel_sz = v; break;
+      case DT_RELA: im.rela = reinterpret_cast<const ElfW(Rela) *>(fix(v)); break;
+      case DT_RELASZ: im.rela_sz = v; break;
+      case kDtAndroidRela: im.packed = true; break;
+      default: break;
+    }
+  }
+  return im.symtab && im.strtab;
+}
+
+bool in_image(const dl_phdr_info *info, uintptr_t a) {
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) &p = info->dlpi_phdr[i];
+    if (p.p_type != PT_LOAD) continue;
+    const uintptr_t lo = info->dlpi_addr + p.p_vaddr;
+    if (a >= lo && a < lo + p.p_memsz) return true;
+  }
+  return false;
+}
+
+// proteksi halaman yang memuat addr menurut /proc/self/maps; -1 bila tidak terpetakan
+int prot_at(uintptr_t addr) {
+  FILE *f = fopen("/proc/self/maps", "re");
+  if (!f) return -1;
+  char l[1024];
+  int prot = -1;
+  while (fgets(l, sizeof l, f)) {
+    unsigned long lo, hi;
+    char perm[5] = {0};
+    if (sscanf(l, "%lx-%lx %4s", &lo, &hi, perm) != 3 || addr < lo || addr >= hi) continue;
+    prot = (perm[0] == 'r' ? PROT_READ : 0) | (perm[1] == 'w' ? PROT_WRITE : 0) |
+           (perm[2] == 'x' ? PROT_EXEC : 0);
+    break;
+  }
+  fclose(f);
+  return prot;
+}
+
+// Tulis satu slot GOT. GOT biasanya read-only (RELRO): buka sebentar, tulis atomik, kembalikan.
+bool got_write(void **slot, void *value) {
+  const uintptr_t pg = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pg - 1);
+  const int prot = prot_at(reinterpret_cast<uintptr_t>(slot));
+  if (prot < 0) return false;  // halaman sudah tidak terpetakan (modul di-unload)
+  const bool flip = !(prot & PROT_WRITE);
+  if (flip && mprotect(reinterpret_cast<void *>(page), pg, prot | PROT_WRITE)) {
+    logf("mprotect GOT gagal", strerror(errno));
+    return false;
+  }
+  __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+  if (flip) mprotect(reinterpret_cast<void *>(page), pg, prot);
+  return true;
+}
+
+bool got_patch(void **slot, const dl_phdr_info *info, GotQuery *q) {
+  if (got_count >= MAX_SLOTS) return false;
+  void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (cur != q->replacement) {
+    // slot lazy yang belum di-resolve masih menunjuk stub PLT di dalam modul itu sendiri
+    void *orig = in_image(info, reinterpret_cast<uintptr_t>(cur)) ? q->real : cur;
+    if (!orig) return false;
+    if (got_count == 0) orig_swap = reinterpret_cast<SwapFn>(orig);  // sebelum slot ditulis
+    else if (orig != reinterpret_cast<void *>(orig_swap)) {
+      logf("slot GOT lain punya fungsi asli berbeda, dilewati", nullptr);
+      return false;
+    }
+    if (!got_write(slot, q->replacement)) return false;
+  }
+  got_slots[got_count++] = slot;
+  return true;
+}
+
+int got_visit(dl_phdr_info *info, size_t, void *arg) {
+  auto *q = static_cast<GotQuery *>(arg);
+  const char *path = info->dlpi_name ? info->dlpi_name : "";
+  if (q->module && !strstr(path, q->module)) return 0;
+  Img im;
+  if (!parse_img(info, im)) return 0;
+  if (im.packed) q->packed = true;
+  const ElfW(Rela) *tab[2] = {im.jmprel, im.rela};
+  const size_t cnt[2] = {im.jmprel_sz / sizeof(ElfW(Rela)), im.rela_sz / sizeof(ElfW(Rela))};
+  for (int t = 0; t < 2; t++) {
+    for (size_t i = 0; tab[t] && i < cnt[t]; i++) {
+      const ElfW(Rela) &r = tab[t][i];
+const uint32_t type = static_cast<uint32_t>(r.r_info);
+      const uint64_t sym = static_cast<uint64_t>(r.r_info) >> 32;
+      if ((type != kRelJumpSlot && type != kRelGlobDat) || !sym) continue;
+      if (strcmp(im.strtab + im.symtab[sym].st_name, q->symbol)) continue;
+      void **slot = reinterpret_cast<void **>(im.bias + r.r_offset);
+      if (q->patch) {
+        if (got_patch(slot, info, q)) q->hits++;
+      } else {
+        q->hits++;
+        const char *name = strrchr(path, '/');
+        name = name ? name + 1 : (path[0] ? path : "(exe)");
+        const size_t n = strlen(q->who);
+        if (!strstr(q->who, name) && n < sizeof q->who)
+          snprintf(q->who + n, sizeof q->who - n, "%s%s", n ? ", " : "", name);
+      }
+    }
+  }
+  return 0;
+}
+
+// Kembalikan slot ke fungsi asli. Slot yang sudah ditimpa pihak lain dibiarkan: mereka memegang
+// hook_swap sebagai fungsi asli mereka, dan hook_swap tetap aman (active=false = pass-through).
+void got_restore() {
+  for (int i = 0; i < got_count; i++)
+    if (__atomic_load_n(got_slots[i], __ATOMIC_ACQUIRE) == reinterpret_cast<void *>(hook_swap) &&
+        prot_at(reinterpret_cast<uintptr_t>(got_slots[i])) >= 0)
+      got_write(got_slots[i], reinterpret_cast<void *>(orig_swap));
+  got_count = 0;
+}
+
+// Hanya dari hook_swap saat loop terbukti (stack akan habis): lepas slot, panggil fungsi asli.
+EGLBoolean bypass_swap(EGLDisplay dpy, EGLSurface surface, SwapFn orig) {
   active = false;
   swap_bad = true;
-  if (!swap_hooked.exchange(false)) return EGL_TRUE;  // thread lain sedang/sudah melepas: lewati frame ini
-  DobbyDestroy(swap_target);
-  logf("loop trampoline eglSwapBuffers terdeteksi, hook dilepas", nullptr);
-  return reinterpret_cast<SwapFn>(swap_target)(dpy, surface);
+  if (in_bypass) return EGL_TRUE;  // orig pun berputar balik ke sini: putus total, lewati frame
+  in_bypass = true;
+  if (swap_hooked.exchange(false)) {
+    got_restore();
+    logf("loop eglSwapBuffers terdeteksi, slot GOT dipulihkan", nullptr);
+  }
+  const EGLBoolean r = orig(dpy, surface);
+  in_bypass = false;
+  return r;
 }
 
 EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surface) {
   // Dibaca sekali. DobbyHook baru mengisi orig_swap SESUDAH patch aktif, jadi sempat null.
   const SwapFn orig = orig_swap;
   if (!orig) return EGL_TRUE;
-  if (swap_nest >= MAX_NEST) return bypass_swap(dpy, surface);
+  if (swap_nest >= MAX_NEST) return bypass_swap(dpy, surface, orig);
   HookScope scope(swap_nest);
   if (scope.outer) {  // UI hanya di hook terluar, dan SELALU sebelum swap asli
     if (!swap_seen.exchange(true)) logf("eglSwapBuffers dipanggil pertama kali", nullptr);
@@ -624,18 +799,29 @@ void *installer(void *) {
     return nullptr;
   }
 
-  char b[96];
-  orig_swap = nullptr;  // jangan pakai sisa pemasangan sebelumnya
-  swap_target = egl_swap;
-  swap_hooked = install(swap_target, reinterpret_cast<void *>(hook_swap),
-                        reinterpret_cast<void **>(&orig_swap));
+  char b[256];
+  pin_library();  // slot GOT akan menunjuk ke kode .so ini: jangan sampai di-unmap
+  GotQuery q{};
+  q.module = "libminecraftpe.so";
+  q.symbol = "eglSwapBuffers";
+  q.real = egl_swap;
+  q.replacement = reinterpret_cast<void *>(hook_swap);
+  q.patch = true;
+  dl_iterate_phdr(got_visit, &q);
+  swap_hooked = got_count > 0;
   if (!swap_hooked) {
-    logf("hook eglSwapBuffers gagal", nullptr);
+    GotQuery r{};  // lapor modul mana yang sebenarnya mengimpor eglSwapBuffers
+    r.symbol = "eglSwapBuffers";
+    dl_iterate_phdr(got_visit, &r);
+    snprintf(b, sizeof b, "pengimpor: %s%s", r.who[0] ? r.who : "(tidak ada)",
+             q.packed ? " [relokasi android-packed tidak didukung]" : "");
+    logf("slot GOT eglSwapBuffers tidak ditemukan di libminecraftpe.so", b);
     installer_done = true;
     return nullptr;
   }
-  snprintf(b, sizeof b, "eglSwapBuffers @ %p, %.1f dtk setelah mulai", swap_target, mono() - t0);
-  logf("hook terpasang", b);
+  snprintf(b, sizeof b, "%d slot di libminecraftpe.so, asli=%p, %.1f dtk setelah mulai", got_count,
+           reinterpret_cast<void *>(orig_swap), mono() - t0);
+  logf("hook GOT eglSwapBuffers terpasang", b);
 
   // Hook input hanya jadi cadangan: bila API sentuh preloader ada, tidak ada patch tambahan
   // di AInputQueue_getEvent (yang mungkin juga di-hook mod lain, mis. input delay).
@@ -676,7 +862,6 @@ extern "C" int overlay_start(void) {
   installer_alive = true;
   return 1;  // hook dipasang nanti oleh thread latar
 }
-
 extern "C" void overlay_stop(void) {
   {
     std::lock_guard<std::mutex> guard(life_mu);
@@ -687,7 +872,7 @@ extern "C" void overlay_stop(void) {
     }
   }
   active = false;
-  if (swap_hooked.exchange(false)) DobbyDestroy(swap_target);   // exchange: tidak dobel dengan bypass_*
+  if (swap_hooked.exchange(false)) got_restore();   // exchange: tidak dobel dengan bypass_swap
   if (event_hooked.exchange(false)) DobbyDestroy(event_target);
   for (int i = 0; i < 100 && in_flight > 0; i++) usleep(10000);  // tunggu hook yang sedang jalan
   std::lock_guard<std::mutex> lock(ui_mu);
